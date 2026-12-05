@@ -107,6 +107,8 @@ const FEAT_SD = [
 ];
 
 /** Gradient-boosted stumps (60 rounds, lr 0.15) on the standardized features.
+ * (An 80-round refit was tried 2026-12-05: grade-local unchanged at 92/100,
+ * so the 60-round fit was kept.)
  * Each stump is [feature index, threshold, value if <= threshold, value if >].
  * The raw score starts at GBM_BASE and each stump subtracts lr * its value.
  * Constants are kept at full double precision: rounding them to 6 decimals

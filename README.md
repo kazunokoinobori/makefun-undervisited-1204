@@ -107,6 +107,16 @@ snapshot, which nothing in the data shows. Mean practice score 0.703 (vs.
 bars 0.2/0.4/0.6 spread evenly, so the gains at the 0.6 bar are the ones
 that matter most.
 
+## Follow-up experiments (2026-12-05, same day)
+
+- GBM 60 → 80 rounds (lr 0.15, refit on the same 12 practice weeks): official
+  grade-local unchanged at 92/100 (12/13, only p01 fails). No improvement on
+  any case, so the 60-round model was kept — the proven config stays.
+- Tie-tolerance guard (already in main.ts): stump thresholds are compared with
+  a 1e-9 tolerance and constants kept at full double precision, because
+  feature 11 (platform drift) is constant within a snapshot and its
+  standardized value can coincide exactly with a quantile threshold.
+
 ## Files
 
 - `main.ts` — the whole entry (entrypoint at the repository root).
