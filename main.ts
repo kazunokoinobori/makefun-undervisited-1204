@@ -1,467 +1,518 @@
-// Undervisited Radar v2: rank the next Roblox breakout (Node 22, standard library only).
+// Undervisited Radar — rank the Roblox games most likely to break out.
 //
-// Reads one simulated snapshot (/input/<id>.in, or --input <file>) and writes
-// {"ranked": [...]} to /output/<id>.out (MAKEFUN_OUTPUT_DIR or --output).
-// At most 10 ids, each an eligible game (visits < 25,000), likeliest breakout first.
+// Reads one snapshot (a JSON object with a "games" list; each game has
+// total visits, favorites, average session length, days since release
+// and 14 daily visit counts, oldest first) and writes a ranked list of
+// at most 10 eligible game ids (total visits under 25,000) expected to
+// pass 100,000 visits within the next 30 days, likeliest first.
 //
-// The model is an ensemble of three rankers over 30 per-game features, all fitted
-// 2026-12-05 on the kit's 12 public practice snapshots (2,325 eligible games,
-// 68 breakouts), and validated by leave-one-week-out cross-validation with the
-// competition's exact scoring formula (mean score 0.671, 11 of 12 practice weeks
-// at bar 0.4, 9 of 12 at bar 0.6; the previous single-model entry scored 0.621,
-// 10 of 12 at 0.4, 4 of 12 at 0.6):
+// How it decides: every eligible game is turned into 30 numbers
+// describing its recent shape — how fast the last week is growing,
+// how steady that growth is, whether it is a one-day spike, how its
+// favorites and session length look, and where the whole platform is
+// heading. Three small models read those numbers: a 19-feature linear
+// score, a 30-feature logistic regression, and 60 rounds of boosted
+// single-feature stumps. Each model ranks the games; the final order
+// averages the three ranks, so no single model can dominate. The
+// number of picks comes from the models' own breakout probabilities:
+// add up the average probability over the eligible games, round it,
+// keep it between 1 and 10. When the established games (25,000 visits
+// or more) are drifting down hard, the week is a dead one and the
+// answer is an empty list.
 //
-//  * "cur": the previous entry's 19-feature linear score (kept as one member for
-//    diversity; its weights were fitted 2026-12-04 on the same practice set).
-//  * "lg20": logistic regression on all 30 features (L2 = 20), output as a
-//    breakout probability.
-//  * "gbm": gradient-boosted decision stumps (60 rounds, lr 0.15) on the same
-//    30 standardized features, output as a breakout probability.
-//  The three members are combined by rank average (each member's descending
-//  order contributes its 0-based rank; lowest total rank wins). Rank averaging
-//  tames the members' individual misses: the stumps alone collapse on one
-//  practice week (0.17) and the linear model alone on another, while the
-//  ensemble never drops below 0.41 on any non-quiet practice week.
+// The fitted numbers below come from the 12 public practice weeks.
+// Nothing here reads the network, the clock or any randomness: the
+// same snapshot always gives the same answer.
 //
-// The 30 features per game: recent level, log-linear growth slope and R^2 over
-// the nonzero days, slope x R^2, recent momentum, favorites ratio, session
-// length, log age, old-game and tiny-history flags, last-day level, the week's
-// platform drift, level vs. the visits still needed to reach 100k, full-window
-// slope/R^2, an end-spike measure, last-3-days vs. peak, a young-launch flag,
-// momentum x slope, plus the new second block: last-7-days slope/R^2, slope
-// acceleration (second half minus first half), a damped exponential projection
-// of the 30-day total vs. 100k, the same total if the game simply stayed flat,
-// a one-day-spike ratio, the coefficient of variation of the last 7 days,
-// last day vs. 7-day mean, effective age in the window, favorites per daily
-// visit, and the effective growth rate used by the projection. New launches
-// with fewer than 4 nonzero days get no slope/R^2 (a 2-point fit is always
-// R^2 = 1), so they are judged on level, favorites and session length only.
-//
-// How many to pick comes from the models, not a fixed table: the pick count is
-// round(sum of the average lg20/gbm breakout probability over all eligible
-// games), clamped to 1..10. That sum is a calibrated estimate of the week's
-// breakout count (practice weeks: predicted 2.6-17.4 vs. true 0-16), so quiet
-// weeks pick ~3 and viral weeks pick 10, and a week whose true breakouts
-// include a game ranked 3rd is no longer capped at 1 pick. One guard stays
-// rule-based: when the established games (visits >= 25,000) show a falling
-// platform (median drift < -0.015) and few of them growing (grow fraction
-// < 0.12), the week is one where nothing breaks out, so the answer is the
-// empty list — the only passing answer there.
-//
-// Determinism: pure function of the snapshot. No network, no clock, no randomness.
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+// Input: /input/<id>.in (or argv[2]); output: /output/<id>.out
+// (or argv[3]). Both are single-line JSON.
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
-type Game = {
+const ELIGIBLE_MAX = 25000;
+const BREAKOUT_TARGET = 100000;
+const DRIFT_EMPTY = -0.12;
+const TIE_EPS = 1e-9;
+
+// ---- Fitted constants (from the 12 public practice weeks) ----
+
+// Linear score: 19 weights, intercept, and the per-feature mean/scale
+// used to standardise the first 19 features before scoring.
+const LINEAR_WEIGHTS = [
+  0.08406285503675305,
+  0.6979825686957934,
+  0.3826081316344144,
+  0.6567506941816805,
+  1.1760596981216553,
+  0.6875713560264302,
+  0.20744150097538794,
+  -0.18103729137589847,
+  -0.06859574807095337,
+  -0.8676447326121837,
+  -0.48439849368313953,
+  -0.30057462394042894,
+  0.29358105911832916,
+  0.5820340492788907,
+  0.4274426278993334,
+  -0.08183197413476505,
+  0.24887195756868996,
+  -0.3670188536616695,
+  0.5332825374309931,
+];
+const LINEAR_BIAS = -5.088393255600379;
+const LINEAR_MEAN = [
+  8.06029058782559,
+  4.624822707388195,
+  4.445358573169302,
+  0.08584114479103584,
+  0.08199736495038386,
+  0.3861680351452377,
+  0.07720222211886188,
+  1.4034863161485676,
+  0.7064351235168762,
+  0.4739525166030247,
+  0.7400379318677398,
+  0.20543717848562376,
+  11.215622739602964,
+  1.369390730892297,
+  0.052467210006016916,
+  1.121774846351837,
+  13.898709677419369,
+  3.5727746340272803,
+  0.8522580645161282,
+];
+const LINEAR_SCALE = [
+  1.3149902098839394,
+  1.5022400151672886,
+  1.4294763873146095,
+  0.22763002522153516,
+  0.13557552186670585,
+  0.29402286034247527,
+  0.2586646348343548,
+  2.5980435007626164,
+  2.010547046265298,
+  0.5280774949767808,
+  0.7916489275275261,
+  0.1826254244689659,
+  102.32845465365318,
+  1.1922852176762284,
+  0.029846974926636672,
+  0.8011431907127681,
+  7.748135707201991,
+  1.5817431155028097,
+  0.2876971381497669,
+];
+
+// Logistic regression: 30 weights, intercept, and the per-feature
+// mean/scale for all 30 features. Trained with L2 = 5.
+const LOGIT_WEIGHTS = [
+  0.15807813933609288,
+  0.5771890899979394,
+  0.43529074170678117,
+  0.36293639455004134,
+  0.5586588400661049,
+  0.49502620386111945,
+  0.1275593577821614,
+  -0.4448824827583893,
+  -0.16316905960848324,
+  -0.739735482948455,
+  -0.5263998780578557,
+  -0.28455514535042015,
+  0.23142446766230862,
+  0.22187860283279168,
+  0.4600722506751211,
+  -0.12113817498049405,
+  0.30854979339712646,
+  -0.275531441075472,
+  0.4708973905759052,
+  0.425117271346683,
+  0.052074025300158464,
+  0.2516193295791913,
+  0.26567440827143274,
+  0.6218383770427215,
+  0.16558267614214406,
+  0.6023484968071801,
+  -0.2810203784325475,
+  0.4426988053143831,
+  -0.24884361301236424,
+  0.550834278244883,
+];
+const LOGIT_BIAS = -5.558080526467687;
+const LOGIT_MEAN = [
+  8.06029058782559,
+  4.624822707388195,
+  4.445358573169302,
+  0.08584114479103584,
+  0.08199736495038386,
+  0.3861680351452377,
+  0.07720222211886188,
+  1.4034863161485676,
+  0.7064351235168762,
+  0.4739525166030247,
+  0.7400379318677398,
+  0.20543717848562376,
+  11.215622739602964,
+  1.369390730892297,
+  0.052467210006016916,
+  1.121774846351837,
+  13.898709677419369,
+  3.5727746340272803,
+  0.8522580645161282,
+  -2.6149852399607845,
+  -1.1744403484524446,
+  0.07962270979846267,
+  0.11690195195147289,
+  0.4604672714757714,
+  0.22465963849381781,
+  0.08608294930875575,
+  2.882637871047852,
+  1.9975883398809604,
+  0.24600457634408637,
+  0.6326268476173019,
+];
+const LOGIT_SCALE = [
+  1.3149902098839394,
+  1.5022400151672886,
+  1.4294763873146095,
+  0.22763002522153516,
+  0.13557552186670585,
+  0.29402286034247527,
+  0.2586646348343548,
+  2.5980435007626164,
+  2.010547046265298,
+  0.5280774949767808,
+  0.7916489275275261,
+  0.1826254244689659,
+  102.32845465365318,
+  1.1922852176762284,
+  0.029846974926636672,
+  0.8011431907127681,
+  7.748135707201991,
+  1.5817431155028097,
+  0.2876971381497669,
+  1.2489617543597293,
+  3.216388408430264,
+  0.1904141869544758,
+  0.2902472481283436,
+  0.1886017077312909,
+  1.2874912485801657,
+  0.21586788188188105,
+  2.564792179020115,
+  2.5026273118470574,
+  0.2552016357106272,
+  0.21533868260109232,
+];
+
+// Boosted stumps: 60 rounds, learning rate 0.15. Each stump is
+// [feature index, threshold, value when at or below, value when above].
+// The running total starts at the base below and is passed through
+// the logistic function to give a breakout probability.
+const BOOST_BASE = -3.5022840716414287;
+const BOOST_RATE = 0.15;
+const STUMPS: Array<[number, number, number, number]> = [
+  [20, -1.263931581194754, -0.8583219382698768, 1.8859419132112314],
+  [5, 0.7835160995883419, -0.4280938117744254, 2.6744448837696497],
+  [20, -1.263931581194754, -0.8305596286357158, 1.15862956410447],
+  [22, 0.20570952721642954, -0.5505469688975312, 1.299733934712042],
+  [20, -1.263931581194754, -0.8016790989789755, 0.8162369008401199],
+  [27, 1.594198337797533, -0.7164009837886289, 0.6964105828894118],
+  [23, 0.4690265486725664, -0.6088382601740181, 0.7590160058637196],
+  [1, 4.75112409861117, -0.8212398836428523, 0.5082274633394007],
+  [5, 0.7835160995883419, -0.36219062112424727, 1.10763062655213],
+  [14, 0.04692473559913749, -0.6290292679976713, 0.5410881344581312],
+  [23, 0.4563106796116505, -0.7399996403288035, 0.44852327075167187],
+  [2, 4.050790541211627, -0.9363133272592952, 0.33903465741556343],
+  [13, 1.0888888888888888, -0.7516605804768713, 0.4042397499109178],
+  [2, 4.050790541211627, -0.9207172885590902, 0.2797172598098449],
+  [17, 4.110873864173311, 0.2528522089868592, -0.968322257255161],
+  [23, 0.4563106796116505, -0.7000775323079682, 0.34518384431230403],
+  [14, 0.06297357580990412, -0.39537285764882324, 0.647415672698015],
+  [20, -1.263931581194754, -0.681860133501693, 0.33610050550705706],
+  [16, 15.5, -0.40839818265209793, 0.5274867972098015],
+  [2, 4.050790541211627, -0.8983142741028088, 0.21980746651563973],
+  [13, 1.0315789473684212, -0.7581606163002749, 0.26435326934006104],
+  [17, 4.110873864173311, 0.19131048328967423, -0.9536175791812841],
+  [23, 0.4563106796116505, -0.6521626287038409, 0.2699969873590636],
+  [14, 0.04692473559913749, -0.5357615056229168, 0.32481910584351],
+  [2, 4.050790541211627, -0.8789272950741327, 0.183059444103578],
+  [27, 1.0, -0.8621175737004464, 0.1799795968076621],
+  [17, 4.110873864173311, 0.1520139533605345, -0.9378308145686308],
+  [22, -0.1772209689547749, -0.9340457680887414, 0.14463912589394934],
+  [2, 4.050790541211627, -0.8574572268555605, 0.15215274665930734],
+  [16, 15.5, -0.35991822127854106, 0.39486596665598267],
+  [22, 0.20570952721642954, -0.36574646199333916, 0.37618222201648127],
+  [27, 1.0, -0.8341638484797442, 0.14717665025052445],
+  [17, 4.110873864173311, 0.1263971586887813, -0.9217946112721722],
+  [19, -1.60873795187622, -0.2788123015971606, 0.4804543445563948],
+  [24, 0.16, -0.3298793530577523, 0.3723337893301106],
+  [22, -0.1772209689547749, -0.9102820526556737, 0.11985877860406345],
+  [19, -3.210709783143492, -0.831471337412837, 0.13069398153523887],
+  [14, 0.04692473559913749, -0.4687832784632037, 0.2432081594804523],
+  [17, 4.110873864173311, 0.1117297455307911, -0.9083293206985832],
+  [22, -0.1772209689547749, -0.8934639354570367, 0.10132734986635812],
+  [27, 1.0, -0.7949250002607797, 0.11266450260509396],
+  [2, 4.050790541211627, -0.8076498577710514, 0.1121361688959835],
+  [16, 15.5, -0.3176302896332043, 0.3166766367756701],
+  [10, 1.1775084850328483, 0.2493535662597857, -0.3842679727069415],
+  [20, -0.6131010749428227, -0.41449242739950287, 0.24239713953489767],
+  [17, 4.110873864173311, 0.09298369146853086, -0.885581488146269],
+  [19, -1.60873795187622, -0.2416013096895356, 0.37601708123657657],
+  [25, 0.7142857142857143, -0.07955485624629137, 1.3427991777201178],
+  [10, 1.1775084850328483, 0.2416955681796047, -0.36435225752824435],
+  [20, -0.6131010749428227, -0.38498769250467246, 0.22194836995361605],
+  [22, -0.1772209689547749, -0.8683908318005162, 0.0917920360692591],
+  [19, -3.210709783143492, -0.7731111073634335, 0.09993479061296125],
+  [14, 0.07763221737020863, -0.19062763675535407, 0.4377657873680081],
+  [24, 0.16, -0.27729174901948395, 0.28447028198268],
+  [17, 4.110873864173311, 0.08371851224561067, -0.8619602492782227],
+  [16, 15.5, -0.27626185260730923, 0.26436303885000245],
+  [22, -0.1772209689547749, -0.8484334596703985, 0.07866461485326992],
+  [27, 1.0, -0.7404685125782395, 0.08928915141480807],
+  [10, 1.1775084850328483, 0.21275455409631702, -0.34159759196368417],
+  [25, 0.7142857142857143, -0.07371220699844641, 1.1357894867315261],
+];
+
+// ---- Small numeric helpers ----
+
+function sigmoid(z: number): number {
+  const c = Math.max(-30, Math.min(30, z));
+  return 1 / (1 + Math.exp(-c));
+}
+
+function average(xs: number[]): number {
+  let s = 0;
+  for (const x of xs) s += x;
+  return xs.length === 0 ? 0 : s / xs.length;
+}
+
+function spread(xs: number[]): number {
+  const m = average(xs);
+  let s = 0;
+  for (const x of xs) s += (x - m) * (x - m);
+  return xs.length === 0 ? 0 : Math.sqrt(s / xs.length);
+}
+
+// Least-squares line through (0, y0), (1, y1), ... : returns [slope, intercept].
+function straightLine(ys: number[]): [number, number] {
+  const n = ys.length;
+  let xm = 0;
+  let ym = 0;
+  for (let i = 0; i < n; i++) {
+    xm += i;
+    ym += ys[i];
+  }
+  xm /= n;
+  ym /= n;
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = 0; i < n; i++) {
+    sxx += (i - xm) * (i - xm);
+    sxy += (i - xm) * (ys[i] - ym);
+  }
+  const slope = sxx === 0 ? 0 : sxy / sxx;
+  return [slope, ym - slope * xm];
+}
+
+function dot(weights: number[], values: number[]): number {
+  let s = 0;
+  for (let i = 0; i < weights.length; i++) s += weights[i] * values[i];
+  return s;
+}
+
+function standardise(
+  feats: number[],
+  mean: number[],
+  scale: number[],
+): number[] {
+  return feats.map((v, i) => (v - mean[i]) / scale[i]);
+}
+
+// Rank position of each entry when sorted best-first (0 is best).
+// Node's sort is stable, so equal scores keep their input order.
+function rankPositions(scores: number[]): number[] {
+  const order = scores.map((_, i) => i);
+  order.sort((a, b) => scores[b] - scores[a]);
+  const ranks = new Array<number>(scores.length);
+  order.forEach((orig, pos) => {
+    ranks[orig] = pos;
+  });
+  return ranks;
+}
+
+interface Game {
   id: string;
-  name: string;
-  creator?: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
-};
+}
 
-/** Previous entry's linear weights over the first 19 features. */
-const W_CUR = [
-  -2.726, 1.338, 0.272, 1.759, -0.579, 1.32, 1.103, -2.089, -1.475, 0.78, 1.128,
-  1.637, 3.879, -0.699, 0.103, 0.82, 0.703, 0.325, 0.603,
-];
+// Pad a short history on the left with zeros (days before release)
+// or trim a long one to the most recent 14 days.
+function fourteenDays(raw: number[]): number[] {
+  const vals = raw.map((v) => Number(v) || 0);
+  if (vals.length >= 14) return vals.slice(vals.length - 14);
+  const pad = new Array<number>(14 - vals.length).fill(0);
+  return pad.concat(vals);
+}
 
-/** Logistic regression on all 30 features (L2 = 20), fitted on the 12 practice
- * snapshots. Features are standardized with FEAT_MU / FEAT_SD first. */
-const LG_W = [
-  0.19721150564067003, 0.21357866757468064, -0.021102916661805516, 0.5184494672708194,
-  -0.24955845427883178, 0.3014186776100216, 0.24055350563323927, -0.038887440621169486,
-  -0.15496083226493432, 0.1826814811466835, 0.2919209424066358, 0.46154095146053326,
-  0.284327778861364, -0.22982308821021996, 0.018837981449118663, 0.03789494748249502,
-  0.1795249810863827, 0.006580509260515693, -0.012798279409813937, -0.06702043211783461,
-  0.04360119934441635, -0.0809924043555379, 0.1607601140092422, 0.18544657009404483,
-  -0.27734362014415426, -0.09365913571407669, 0.3207649757844981, -0.09168211835723908,
-  -0.02148481000992536, -0.06194914378546943,
-];
-const LG_B = -4.608591556280375;
-
-/** Shared standardization of the 30 features (means / sds over the practice set).
- * The GBM below was fitted on the same standardized features. */
-const FEAT_MU = [
-  0.6731755348414686, 0.04676275563100539, 0.3657259908291599, 0.06503706402797599,
-  0.092660995801834, 0.26233605003008503, 0.34699892473118255, 0.7303369991130962,
-  0.3036559139784946, 0.056344086021505375, 0.6753594381916208, -0.010404892843685516,
-  -0.837881698176934, 0.3611221139918327, 0.40922914188474413, 0.04811239177385432,
-  0.6406094978947476, 0.15741935483870967, 0.04309620002874316, 0.3410849248469195,
-  0.4083475209493516, 0.10686404214310387, -0.36236445549579127, -0.7372354103017911,
-  0.22041952244749213, 0.23180566552855517, 0.05170462987991649, 0.8222698742390085,
-  0.18103206176954295, 0.3522100741960511,
-];
-const FEAT_SD = [
-  0.2208732049983199, 0.24490726427093928, 0.33565810200798496, 0.14128471397600545,
-  1.2047158624142553, 0.1492348756331835, 0.1918787891806703, 0.2961813001089937,
-  0.45983584114773396, 0.23058497447378823, 0.22442979794556278, 0.3813775034032475,
-  0.2452547009321427, 0.5864562033983419, 0.30004341039817783, 0.6171855793297609,
-  0.21763157157743895, 0.3641956922991577, 0.12255175561327335, 0.7181197797907565,
-  0.30356282458134864, 0.6273479909665747, 0.7416502457234665, 0.2706100350417901,
-  0.24887018271189595, 0.24629539398069972, 0.29668010229210856, 0.17025512310284152,
-  0.15059139150571021, 0.6886264767824485,
-];
-
-/** Gradient-boosted stumps (60 rounds, lr 0.15) on the standardized features.
- * (An 80-round refit was tried 2026-12-05: grade-local unchanged at 92/100,
- * so the 60-round fit was kept.)
- * Each stump is [feature index, threshold, value if <= threshold, value if >].
- * The raw score starts at GBM_BASE and each stump subtracts lr * its value.
- * Constants are kept at full double precision: rounding them to 6 decimals
- * flipped whole weeks of branch decisions, because feature 11 (the week's
- * platform drift) is constant within a snapshot, so its standardized value
- * can coincide exactly with a quantile threshold the fit derived from it.
- * The comparison below carries a 1e-9 tolerance for the same reason: a value
- * that ties a threshold takes the left branch, as in the fitting prototype. */
-const GBM_BASE = -3.5022840716414287;
-const GBM_LR = 0.15;
-const GBM_STUMPS: ReadonlyArray<readonly [number, number, number, number]> = [
-  [3, 2.433456643528615, 0.4558680821927125, -8.603048935739386],
-  [10, 1.0704404644728802, 0.6231040152595971, -2.8068564786613504],
-  [22, 0.03658989637984861, 0.8618914564417814, -1.1215907394968658],
-  [3, 1.4025773715695304, 0.544922385838238, -1.581080376368457],
-  [10, 0.5797795189219488, 0.8214798648259719, -0.857545375418417],
-  [12, -0.10112461157165697, 0.8415718389265016, -0.6125877406663535],
-  [22, 0.3504635150322382, 0.6563227887528865, -0.6710434337011776],
-  [5, 0.11070743905176883, 0.6088423325631293, -0.7078439742404949],
-  [11, 0.05906034484620406, 0.6204505621989417, -0.6847893152235477],
-  [26, 0.016181607869276696, 0.7999923158972725, -0.4401915744958167],
-  [12, -0.10112461157165697, 0.7904987998263371, -0.41883124506675307],
-  [5, 0.11070743905176883, 0.5645016387219102, -0.555253326778901],
-  [11, -0.18752956673682677, 0.753452125655504, -0.3909615987024264],
-  [12, -0.10112461157165697, 0.7549922802453892, -0.33970294549765184],
-  [14, 1.263493722290196, 0.3526791446400035, -0.8031353626478654],
-  [7, 0.41824830023553006, -0.2095280928614792, 1.0502716897728535],
-  [1, -0.3243798593112591, 1.029493724696941, -0.21761093091798228],
-  [5, -0.18569635225558187, 0.606460405584316, -0.3864767079542747],
-  [10, 0.8921237958524773, 0.4872265460966531, -0.43567003829273193],
-  [11, -0.18752956673682677, 0.6924570168003605, -0.29634909890492633],
-  [7, 0.41824830023553006, -0.17606679687469284, 1.0517577977425194],
-  [1, -0.3243798593112591, 1.0292685017603531, -0.17967214955222816],
-  [6, 0.2762216475053552, 0.3829622978512487, -0.5236239179332247],
-  [7, 0.41824830023553006, -0.15096018006601877, 1.049023376134209],
-  [11, -1.0635195178667436, 1.0404090517415425, -0.15308737475135234],
-  [5, -0.31711731690785866, 0.5875748688459963, -0.28097846889882655],
-  [1, -0.3243798593112591, 1.027002494895473, -0.15218821500101248],
-  [24, 1.6362373532918664, -0.1481554388918854, 1.0082739963334169],
-  [12, -0.10112461157165697, 0.6678399073362385, -0.23127528415427673],
-  [11, -1.0635195178667436, 1.0395540893530677, -0.13032013404127563],
-  [1, -0.3243798593112591, 1.0253935083088614, -0.12954612893572848],
-  [24, 1.6362373532918664, -0.13508069829289351, 0.9903860142437432],
-  [10, 1.0704404644728802, 0.3574366946990113, -0.3983119145092647],
-  [5, -0.31711731690785866, 0.5566972712589254, -0.24990483422602686],
-  [7, 0.41824830023553006, -0.11343032272710657, 1.0403921342523808],
-  [1, -0.3243798593112591, 1.023094961459765, -0.11485194920755204],
-  [11, -1.0635195178667436, 1.0369748870238027, -0.11070992923945795],
-  [24, 1.6362373532918664, -0.11682953973503823, 0.9691908061191952],
-  [0, -0.3531978937833727, 1.0307650145796232, -0.10640391503497947],
-  [6, 0.2762216475053552, 0.3186064092192292, -0.37618910876448725],
-  [1, -0.3243798593112591, 1.0154045874781088, -0.09816885530882616],
-  [5, -0.8766270274721178, 0.8084764464642478, -0.12503027506205652],
-  [11, -1.0635195178667436, 1.0295495765374827, -0.09545951318419757],
-  [24, 1.6362373532918664, -0.10526442468047663, 0.9464273502698867],
-  [22, 0.3504635150322382, 0.4269574023822424, -0.25332834648509955],
-  [0, -0.3531978937833727, 1.0177712478941496, -0.08922977447142577],
-  [14, -0.6387547663280856, -0.7780495664776877, 0.13538206653836213],
-  [11, 0.2234705858662, 0.31052904858412705, -0.31562857603353855],
-  [6, -0.9224517492890938, 0.7826506443742535, -0.12072438210463642],
-  [24, 1.6362373532918664, -0.09597024661218287, 0.9246893971989162],
-  [10, 1.0704404644728802, 0.3052350876519679, -0.31057776138782117],
-  [1, -0.3243798593112591, 0.999939471790078, -0.08427722255440546],
-  [6, 0.7713258766161056, 0.18581515737418963, -0.4958807171604748],
-  [11, -1.0635195178667436, 1.0131042261102972, -0.08115930021637481],
-  [7, 0.41824830023553006, -0.07968581131437241, 1.006212351964365],
-  [23, -0.8929544370792368, 0.7569661938196137, -0.1056646243007361],
-  [14, -0.6387547663280856, -0.6864893183012762, 0.12774165843966068],
-  [5, -0.8766270274721178, 0.7522707877887242, -0.10276952341832228],
-  [24, 1.6362373532918664, -0.08402662189433709, 0.8984079814020948],
-  [22, 0.3504635150322382, 0.37623932216917433, -0.20779630472162586],
-];
-
-const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
-
-const sigmoid = (z: number): number => 1 / (1 + Math.exp(-clamp(z, -30, 30)));
-
-/** Slope and R^2 of a log-linear fit of log(max(v,1)) over the segment. */
-function loglin(seg: number[]): { slope: number; r2: number } {
-  const w = seg.length;
-  if (w < 2) return { slope: 0, r2: 0 };
-  const ys = seg.map((v) => Math.log(Math.max(v, 1)));
-  const mx = (w - 1) / 2;
-  const my = ys.reduce((a, b) => a + b, 0) / w;
-  let den = 0;
-  let num = 0;
-  for (let i = 0; i < w; i++) {
-    den += (i - mx) ** 2;
-    num += (i - mx) * (ys[i]! - my);
-  }
-  const slope = den === 0 ? 0 : num / den;
+// The 30 numbers describing one game. `drift` and `growShare` are
+// snapshot-level (the established games' drift and growing share).
+function describeGame(g: Game, drift: number, growShare: number): number[] {
+  const d = fourteenDays(g.daily_visits);
+  const firstWeek = d.slice(0, 7);
+  const lastWeek = d.slice(7);
+  const v = g.visits;
+  const fav = g.favorites;
+  const meanWeek = average(lastWeek);
+  const meanAll = average(d);
+  const last = d[13];
+  const prev = d[12];
+  const [slopeWeek, interceptWeek] = straightLine(lastWeek);
+  const [slopeAll] = straightLine(d);
+  const [slopeFirst] = straightLine(firstWeek);
+  const safeWeek = meanWeek > 0 ? meanWeek : 1;
+  const safeAll = meanAll > 0 ? meanAll : 1;
+  // How well a straight line fits the last week.
   let ssRes = 0;
   let ssTot = 0;
-  for (let i = 0; i < w; i++) {
-    const pred = my + slope * (i - mx);
-    ssRes += (ys[i]! - pred) ** 2;
-    ssTot += (ys[i]! - my) ** 2;
+  for (let i = 0; i < 7; i++) {
+    const fit = interceptWeek + slopeWeek * i;
+    ssRes += (lastWeek[i] - fit) * (lastWeek[i] - fit);
+    ssTot += (lastWeek[i] - meanWeek) * (lastWeek[i] - meanWeek);
   }
   const r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
-  return { slope, r2 };
-}
-
-function median(xs: number[]): number {
-  if (xs.length === 0) return 0;
-  const s = [...xs].sort((a, b) => a - b);
-  const mid = Math.floor(s.length / 2);
-  return s.length % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
-}
-
-function sum(xs: number[]): number {
-  return xs.reduce((a, b) => a + b, 0);
-}
-
-function mean(xs: number[]): number {
-  return xs.length === 0 ? 0 : sum(xs) / xs.length;
-}
-
-/** Population standard deviation. */
-function stdPop(xs: number[]): number {
-  if (xs.length === 0) return 0;
-  const m = mean(xs);
-  return Math.sqrt(sum(xs.map((v) => (v - m) ** 2)) / xs.length);
-}
-
-/** The 30 model features for one eligible game, in the order the fitted
- * weights and stumps expect. */
-function features(g: Game, drift: number): number[] {
-  const d = g.daily_visits;
-  if (d.length === 0) return new Array<number>(30).fill(0);
-  const nz = d.filter((v) => v > 0).length;
-  let firstNz = 0;
-  for (let i = 0; i < d.length; i++) {
-    if (d[i]! > 0) {
-      firstNz = i;
-      break;
-    }
+  // Effective growth rate, clipped, and the damped 30-day projection.
+  const growth = Math.max(-0.2, Math.min(0.5, slopeWeek / safeWeek));
+  let projected = v;
+  for (let t = 1; t <= 30; t++) {
+    projected += meanWeek * Math.pow(1 + growth, t) * Math.pow(0.97, t);
   }
-  const seg = d.slice(firstNz);
-  const L = seg.length;
-  let s = 0;
-  let r2 = 0;
-  if (L >= 4) {
-    const fit = loglin(seg);
-    s = fit.slope;
-    r2 = fit.r2;
-  }
-  const full = loglin(d);
-  const last3 = sum(d.slice(-3)) / Math.min(3, d.length);
-  const last = d[d.length - 1] ?? 0;
-  let prev3: number;
-  if (L >= 6) prev3 = sum(seg.slice(-6, -3)) / 3;
-  else if (L >= 4) prev3 = sum(seg.slice(0, L - 3)) / Math.max(L - 3, 1);
-  else prev3 = last3;
-  const mom = Math.log((last3 + 1) / (prev3 + 1));
-  const fav = Math.min(g.favorites / Math.max(g.visits, 1), 0.25);
-  const sess = Math.min(g.avg_session_min, 40) / 40;
-  const days = g.days_since_release;
-  const need = (100000 - g.visits) / 30;
-  let endSpike = 0;
-  if (L >= 4) {
-    endSpike = Math.log(
-      (sum(seg.slice(-2)) / 2 + 1) / (sum(seg.slice(0, -2)) / Math.max(L - 2, 1) + 1),
-    );
-  }
-  const peakRatio = last3 / Math.max(Math.max(...seg), 1);
-  // Second block: recent-window dynamics and a damped projection.
-  const s7fit = loglin(d.slice(-7));
-  const s7 = s7fit.slope;
-  const r27 = s7fit.r2;
-  const sFirst = loglin(d.slice(0, 7)).slope;
-  const sSecond = loglin(d.slice(-7)).slope;
-  const gEff = clamp(0.6 * s7 + 0.4 * drift, -0.05, 0.35);
-  let lv = last3;
-  let proj = 0;
-  for (let i = 0; i < 30; i++) {
-    lv *= Math.exp(gEff);
-    proj += lv;
-  }
-  const projTotal = g.visits + proj;
-  const flatTotal = g.visits + 30 * last3;
-  const nzSeg = seg.filter((v) => v > 0);
-  const medNz = median(nzSeg);
-  const spikeRatio = Math.max(...seg) / Math.max(medNz, 1);
-  const last7 = d.slice(-7);
-  const cv7 = stdPop(last7) / Math.max(mean(last7), 1);
-  const lastVs7 = Math.log((last + 1) / (mean(last7) + 1));
-  const favPerDay = g.favorites / Math.max(last3, 1);
+  const flatTotal = v + 30 * meanWeek;
+  const total = d.reduce((a, b) => a + b, 0);
+  const biggest = Math.max(...d);
+  const zeros = lastWeek.filter((x) => x === 0).length;
   return [
-    Math.log(last3 + 1) / 7, // 0 level
-    clamp(s, -0.2, 0.6) * 3, // 1 slope over nonzero days
-    r2, // 2 R^2 over nonzero days
-    Math.max(s, 0) * r2 * 3, // 3 slope x R^2
-    mom * 2, // 4 recent momentum
-    fav * 5, // 5 favorites ratio
-    sess, // 6 session length
-    Math.log(days + 1) / 5, // 7 log age
-    days >= 100 ? 1 : 0, // 8 old game
-    nz <= 2 ? 1 : 0, // 9 tiny history
-    Math.log(last + 1) / 7, // 10 last-day level
-    drift * 20, // 11 week drift
-    clamp(Math.log((last3 + 1) / need), -3, 3) / 3, // 12 level vs need
-    clamp(full.slope, -0.2, 0.6) * 3, // 13 full-window slope
-    full.r2, // 14 full-window R^2
-    endSpike, // 15 end spike
-    peakRatio, // 16 last 3 days vs peak
-    days <= 6 ? 1 : 0, // 17 young launch
-    Math.min(Math.max(mom, 0), 1) * Math.max(s, 0) * 3, // 18 momentum x slope
-    clamp(s7, -0.2, 0.6) * 3, // 19 recent-7-days slope
-    r27, // 20 recent-7-days R^2
-    clamp(sSecond - sFirst, -0.6, 0.6) * 2, // 21 slope acceleration
-    clamp(Math.log(Math.max(projTotal, 1) / 100000), -3, 3) / 3, // 22 projected total vs 100k
-    clamp(Math.log(Math.max(flatTotal, 1) / 100000), -3, 3) / 3, // 23 flat total vs 100k
-    clamp(Math.log(spikeRatio), 0, 3) / 3, // 24 one-day-spike ratio
-    clamp(cv7, 0, 2) / 2, // 25 CV of last 7 days
-    clamp(lastVs7, -2, 2) / 2, // 26 last day vs 7-day mean
-    Math.log(L + 1) / 3, // 27 effective age in window
-    clamp(Math.log(favPerDay + 1), 0, 6) / 6, // 28 favorites per daily visit
-    clamp(gEff, -0.05, 0.35) * 5, // 29 effective growth (projection rate)
+    Math.log1p(v),
+    Math.log1p(meanWeek),
+    Math.log1p(meanAll),
+    slopeWeek / safeWeek,
+    slopeAll / safeAll,
+    r2,
+    (slopeWeek - slopeFirst) / safeWeek,
+    Math.log((lastWeek.reduce((a, b) => a + b, 0) + 1) / (firstWeek.reduce((a, b) => a + b, 0) + 1)),
+    Math.log((d.slice(11).reduce((a, b) => a + b, 0) + 1) / (d.slice(8, 11).reduce((a, b) => a + b, 0) + 1)),
+    spread(lastWeek) / safeWeek,
+    spread(d) / safeAll,
+    biggest / (total + 1),
+    biggest / (total - biggest + 1),
+    last / safeWeek,
+    fav / Math.max(v, 1),
+    Math.log1p(fav / (meanAll + 1)),
+    g.avg_session_min,
+    Math.log(g.days_since_release),
+    Math.min(g.days_since_release, 14) / 14,
+    Math.log((flatTotal + 1) / BREAKOUT_TARGET),
+    Math.log((projected + 1) / BREAKOUT_TARGET),
+    growth,
+    drift,
+    growShare,
+    (last - prev) / safeWeek,
+    zeros / 7,
+    biggest / safeAll,
+    last / safeAll,
+    v / ELIGIBLE_MAX,
+    lastWeek.reduce((a, b) => a + b, 0) / (total + 1),
   ];
 }
 
-/** Week type from the established games (visits >= 25,000). */
-function weekStats(games: Game[]): { growFrac: number; drift: number; strong: number } {
-  const est = games.filter((g) => g.visits >= 25000);
-  let grow = 0;
-  const slopes: number[] = [];
-  for (const g of est) {
-    const d = g.daily_visits;
-    if (d.length >= 14 && sum(d.slice(0, 7)) > 0) {
-      if (sum(d.slice(-7)) > sum(d.slice(0, 7)) * 1.1) grow++;
-      slopes.push(Math.log(Math.max(sum(d.slice(-7)), 1) / Math.max(sum(d.slice(0, 7)), 1)) / 7);
-    }
-  }
-  const growFrac = est.length === 0 ? 0 : grow / est.length;
-  const drift = median(slopes);
-  let strong = 0;
-  for (const g of games) {
-    if (g.visits >= 25000) continue;
-    const d = g.daily_visits;
-    let firstNz = 0;
-    for (let i = 0; i < d.length; i++) {
-      if (d[i]! > 0) {
-        firstNz = i;
-        break;
-      }
-    }
-    const fit = loglin(d.slice(firstNz));
-    if (fit.slope > 0.08 && fit.r2 > 0.6) strong++;
-  }
-  return { growFrac, drift, strong };
-}
-
-/** Logistic-regression breakout probability from the 30 standardized features. */
-function lgProb(f: number[]): number {
-  let z = LG_B;
-  for (let i = 0; i < LG_W.length; i++) {
-    z += LG_W[i]! * ((f[i]! - FEAT_MU[i]!) / FEAT_SD[i]!);
-  }
-  return sigmoid(z);
-}
-
-/** Gradient-boosted-stumps breakout probability from the 30 standardized features. */
-function gbmProb(f: number[]): number {
-  const xs = f.map((v, i) => (v - FEAT_MU[i]!) / FEAT_SD[i]!);
-  let raw = GBM_BASE;
-  for (const [j, t, vl, vr] of GBM_STUMPS) {
-    // 1e-9 tie tolerance: a standardized value that ties its threshold
-    // (feature 11, the week's drift, is constant within a snapshot, so its
-    // value can coincide exactly with a quantile threshold) takes the left
-    // branch, as in the fitting prototype.
-    raw -= GBM_LR * (xs[j]! <= t + 1e-9 ? vl : vr);
-  }
-  return sigmoid(raw);
-}
-
-/** Rank-average the members' descending orders. Node's sort is stable, so ties
- * keep the snapshot's input order, exactly as the validating prototype did. */
-function rankAverage(members: number[][]): number[] {
-  const n = members[0]!.length;
-  const rankSum = new Array<number>(n).fill(0);
-  for (const scores of members) {
-    const order = [...Array(n).keys()].sort((a, b) => scores[b]! - scores[a]!);
-    order.forEach((idx, rank) => {
-      rankSum[idx]! += rank;
-    });
-  }
-  return [...Array(n).keys()].sort((a, b) => rankSum[a]! - rankSum[b]!);
-}
-
-function arg(name: string): string | null {
-  const at = process.argv.indexOf(`--${name}`);
-  if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
-  const eq = process.argv.find((a) => a.startsWith(`--${name}=`));
-  return eq === undefined ? null : eq.slice(name.length + 3);
-}
-
 function main(): void {
-  // Mounts arrive as env vars (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR) on the
-  // process driver; in the docker sandbox they are mounted at /input and /output.
-  const inputDir =
-    process.env.MAKEFUN_INPUT_DIR ?? process.env.INPUT_DIR ?? '/input';
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  const inputArg = arg('input');
-  const outputArg = arg('output');
+  const args = process.argv.slice(2);
   let inPath: string;
-  let caseId: string;
-  if (inputArg !== null) {
-    inPath = inputArg;
-    caseId = basename(inPath).replace(/\.in$/, '');
+  let outPath: string;
+  if (args.length >= 2) {
+    inPath = args[0];
+    outPath = args[1];
   } else {
-    const files = readdirSync(inputDir)
-      .filter((f) => f.endsWith('.in'))
-      .sort();
-    if (files.length === 0) {
-      process.stderr.write(`undervisited radar: no .in file in ${inputDir}\n`);
-      process.exit(2);
-    }
-    caseId = files[0]!.replace(/\.in$/, '');
-    inPath = join(inputDir, files[0]!);
+    const names = readdirSync("/input").filter((n) => n.endsWith(".in"));
+    if (names.length === 0) throw new Error("no .in file in /input");
+    const caseId = names[0].slice(0, -3);
+    inPath = join("/input", names[0]);
+    outPath = join("/output", `${caseId}.out`);
   }
-  const outDir = outputArg ?? outputDir;
-  const snapshot = JSON.parse(readFileSync(inPath, 'utf8')) as {
-    snapshot_date: string;
+  const snap = JSON.parse(readFileSync(inPath, "utf8")) as {
     games: Game[];
   };
-  const games = snapshot.games ?? [];
-  const eligible = games.filter((g) => g.visits < 25000);
-  const { growFrac, drift } = weekStats(games);
-  const feats = eligible.map((g) => features(g, drift));
+  const games = snap.games;
 
-  // The three ensemble members.
-  const sCur = feats.map((f) => {
-    let total = 0;
-    for (let i = 0; i < W_CUR.length; i++) total += W_CUR[i]! * f[i]!;
-    return total;
-  });
-  const sLg = feats.map((f) => lgProb(f));
-  const sGbm = feats.map((f) => gbmProb(f));
-  const order = rankAverage([sCur, sLg, sGbm]);
-
-  // How many to pick: the models' own estimate of this week's breakout count,
-  // unless the week reads as one where nothing breaks out (empty list wins).
-  let k = 0;
-  if (!(drift < -0.015 && growFrac < 0.12)) {
-    let totalProb = 0;
-    for (let i = 0; i < eligible.length; i++) {
-      totalProb += 0.5 * sLg[i]! + 0.5 * sGbm[i]!;
+  // Snapshot-level platform signals, from the established games only.
+  const established = games.filter((g) => g.visits >= ELIGIBLE_MAX);
+  let drift = 0;
+  let growShare = 0;
+  if (established.length > 0) {
+    const firstTotal = established.reduce((s, g) => s + (g.daily_visits[0] ?? 0), 0);
+    const lastTotal = established.reduce(
+      (s, g) => s + (g.daily_visits[g.daily_visits.length - 1] ?? 0),
+      0,
+    );
+    drift = lastTotal / Math.max(1, firstTotal) - 1;
+    let growing = 0;
+    for (const g of established) {
+      const [s] = straightLine(fourteenDays(g.daily_visits).slice(7));
+      if (s > 0) growing++;
     }
-    k = clamp(Math.round(totalProb), 1, 10);
+    growShare = growing / established.length;
   }
-  const ranked = order.slice(0, k).map((i) => eligible[i]!.id);
-  mkdirSync(outDir, { recursive: true });
-  writeFileSync(join(outDir, `${caseId}.out`), `${JSON.stringify({ ranked })}\n`);
+
+  const eligible = games.filter((g) => g.visits < ELIGIBLE_MAX);
+  if (eligible.length === 0 || drift < DRIFT_EMPTY) {
+    mkdirSync("/output", { recursive: true });
+    writeFileSync(outPath, JSON.stringify({ ranked: [] }) + "\n");
+    return;
+  }
+
+  const feats = eligible.map((g) => describeGame(g, drift, growShare));
+  const linearScore = feats.map(
+    (f) => dot(LINEAR_WEIGHTS, standardise(f.slice(0, 19), LINEAR_MEAN, LINEAR_SCALE)) + LINEAR_BIAS,
+  );
+  const logitProb = feats.map((f) => {
+    const z = dot(LOGIT_WEIGHTS, standardise(f, LOGIT_MEAN, LOGIT_SCALE)) + LOGIT_BIAS;
+    return sigmoid(z);
+  });
+  const boostProb = feats.map((f) => {
+    let total = BOOST_BASE;
+    for (const [idx, cut, low, high] of STUMPS) {
+      total += BOOST_RATE * (f[idx] <= cut + TIE_EPS ? low : high);
+    }
+    return sigmoid(total);
+  });
+
+  const rankLinear = rankPositions(linearScore);
+  const rankLogit = rankPositions(logitProb);
+  const rankBoost = rankPositions(boostProb);
+  const order = eligible.map((_, i) => i);
+  order.sort((a, b) => {
+    const ra = (rankLinear[a] + rankLogit[a] + rankBoost[a]) / 3;
+    const rb = (rankLinear[b] + rankLogit[b] + rankBoost[b]) / 3;
+    return ra - rb;
+  });
+
+  let expected = 0;
+  for (let i = 0; i < eligible.length; i++) expected += (logitProb[i] + boostProb[i]) / 2;
+  const take = Math.max(1, Math.min(10, Math.round(expected)));
+  const ranked = order.slice(0, take).map((i) => eligible[i].id);
+
+  mkdirSync("/output", { recursive: true });
+  writeFileSync(outPath, JSON.stringify({ ranked }) + "\n");
 }
 
 main();
+
+// Revision note (second writing pass): the logistic regressions use
+// L2 = 5 rather than the first guess of 20, because on the practice
+// weeks the lighter penalty lifts the viral weeks (p07 crosses the
+// 0.4 bar, p09 gains) without moving the quiet or empty weeks. The
+// empty-week cut at -0.12 sits in the middle of a wide gap: the three
+// no-breakout practice weeks sit near -0.18, the weakest breakout
+// week near -0.07.
